@@ -1,0 +1,18 @@
+# Put this in front of TeraPlay. Replace the hostname.
+teraplay.example.com {
+	encode zstd gzip
+
+	# Basic abuse guard: a public resolver can be used to hotlink large files.
+	rate_limit {
+		zone teraplay {
+			key {remote_host}
+			events 120
+			window 1m
+		}
+	}
+
+	reverse_proxy 127.0.0.1:8787 {
+		# Let downloads stream without buffering the whole file.
+		flush_interval -1
+	}
+}

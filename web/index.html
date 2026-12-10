@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>TeraPlay — Terabox player &amp; downloader</title>
+    <meta
+      name="description"
+      content="Play and download public Terabox share links in the browser. No ads, no login, no play counter."
+    />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%237c5cff'/%3E%3Cpath d='M25 19l20 13-20 13z' fill='white'/%3E%3C/svg%3E" />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="TeraPlay home">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M8 5.5v13l11-6.5z" /></svg>
+        </span>
+        <span class="brand-name">Tera<span>Play</span></span>
+      </a>
+      <nav class="topnav">
+        <button class="navlink active" data-view="home">Home</button>
+        <button class="navlink" data-view="library">Library</button>
+        <span class="pill">No ads · No login · No limits</span>
+      </nav>
+    </header>
+
+    <main>
+      <section id="view-home" class="view">
+        <div class="hero">
+          <p class="eyebrow">Terabox share player</p>
+          <h1>Play &amp; download<br /><span class="grad">Terabox links</span></h1>
+          <p class="lede">
+            Paste a public TeraBox share link. Stream it in HD or save it to your
+            device — no account, no ad breaks, no play counter.
+          </p>
+
+          <form id="link-form" class="linkbar" autocomplete="off">
+            <input
+              id="link-input"
+              type="text"
+              inputmode="url"
+              placeholder="https://www.terabox.com/s/..."
+              aria-label="Terabox share link"
+              spellcheck="false"
+            />
+            <button type="submit" class="primary" id="open-btn">Open</button>
+          </form>
+          <p class="hint">
+            Works with terabox.com, 1024terabox.com, teraboxapp.com, 4funbox.com,
+            dubox.com and <code>?surl=</code> links.
+          </p>
+
+          <div id="alert" class="alert" role="alert" hidden></div>
+        </div>
+
+        <section id="results" class="results" hidden>
+          <div class="result-head">
+            <div class="result-title-wrap">
+              <h2 id="result-title">Shared files</h2>
+              <p id="result-meta" class="muted"></p>
+            </div>
+            <div class="result-actions">
+              <button id="back-btn" class="ghost" hidden>↑ Up</button>
+              <button id="download-all" class="ghost">Download all</button>
+            </div>
+          </div>
+          <div id="crumbs" class="crumbs" hidden></div>
+          <div id="file-grid" class="grid"></div>
+          <div id="empty" class="empty" hidden>
+            <span class="empty-icon">∅</span>
+            <p>This folder is empty.</p>
+          </div>
+        </section>
+
+        <section class="features">
+          <article class="feature">
+            <span class="feature-icon">▶</span>
+            <h3>Instant HD player</h3>
+            <p>Adaptive, seekable playback with speeds, picture-in-picture and theater mode.</p>
+          </article>
+          <article class="feature">
+            <span class="feature-icon">⇩</span>
+            <h3>Direct downloads</h3>
+            <p>Grab single files or whole folders through a fast streaming proxy.</p>
+          </article>
+          <article class="feature">
+            <span class="feature-icon">◈</span>
+            <h3>Your library</h3>
+            <p>Recent links and bookmarks stay in your browser. Nothing is uploaded.</p>
+          </article>
+        </section>
+      </section>
+
+      <section id="view-library" class="view" hidden>
+        <div class="library-head">
+          <h2>Library</h2>
+          <p class="muted">Saved locally in this browser.</p>
+        </div>
+        <div class="tabs" role="tablist">
+          <button class="tab active" data-tab="history" role="tab">History</button>
+          <button class="tab" data-tab="bookmarks" role="tab">Bookmarks</button>
+          <button class="tab-spacer"></button>
+          <button id="clear-library" class="ghost small">Clear</button>
+        </div>
+        <div id="library-list" class="library-list"></div>
+        <p id="library-empty" class="muted" hidden>Nothing here yet.</p>
+      </section>
+    </main>
+
+    <div id="player" class="modal" hidden>
+      <div class="modal-backdrop" data-close></div>
+      <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="player-title">
+        <div class="modal-head">
+          <h3 id="player-title">Now playing</h3>
+          <button class="icon" data-close aria-label="Close player">✕</button>
+        </div>
+        <div class="video-wrap">
+          <video id="video" controls playsinline preload="metadata"></video>
+        </div>
+        <div class="player-bar">
+          <span id="player-status" class="muted"></span>
+          <div class="spacer"></div>
+          <a id="player-download" class="ghost" href="#" download>Download</a>
+          <button id="pip" class="ghost">PiP</button>
+          <button id="theater" class="ghost">Theater</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="toast" class="toast" role="status" hidden></div>
+
+    <footer class="site-footer">
+      <p>
+        TeraPlay is an independent player for publicly shared links. It stores no
+        files and is not affiliated with TeraBox.
+      </p>
+      <p class="muted small">
+        Only download content you have the rights to. Respect copyright and the
+        host's terms of service.
+      </p>
+    </footer>
+
+    <script src="/app.js" defer></script>
+  </body>
+</html>
