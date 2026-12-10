@@ -3,3 +3,5 @@
 /tools
 *.log
 .env
+telegram-token.txt
+public-url.txt
