@@ -157,6 +157,9 @@ async fn main() {
         .route("/api/list", get(list))
         .route("/api/file", get(file))
         .route("/api/media", get(proxy::media))
+        .route("/api/hls", get(proxy::hls))
+        .route("/api/hls/seg", get(proxy::hls_segment))
+        .route("/api/hls/file", get(proxy::hls_file))
         .fallback_service(serve)
         .layer(TraceLayer::new_for_http())
         .with_state(state);

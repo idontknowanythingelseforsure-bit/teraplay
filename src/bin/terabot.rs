@@ -100,17 +100,22 @@ impl Bot {
         Ok(())
     }
 
-    async fn download(&self, dlink: &str) -> Result<Vec<u8>> {
-        let resp = self
+    /// Fetch a media URL (direct link or transcoded CDN URL) into memory,
+    /// refusing anything larger than the Telegram upload cap.
+    async fn download(&self, url: &str) -> Result<Vec<u8>> {
+        let mut req = self
             .tb
             .http()
-            .get(dlink)
+            .get(url)
             .header("Referer", UA_REFERER)
             .header("Accept", "*/*")
-            .send()
-            .await?;
+            .timeout(Duration::from_secs(600));
+        if let Some(cookie) = self.tb.cookie() {
+            req = req.header("Cookie", cookie);
+        }
+        let resp = req.send().await?;
         let status = resp.status();
-        if !status.is_success() {
+        if !status.is_success() && status.as_u16() != 206 {
             return Err(anyhow!("Terabox returned HTTP {status} for the file"));
         }
         if let Some(len) = resp.content_length() {
@@ -164,7 +169,7 @@ impl Bot {
         let size = file["size"].as_u64().unwrap_or(0);
         let is_video = file["is_video"] == json!(true);
 
-        if size > MAX_BYTES {
+        if !is_video && size > MAX_BYTES {
             self.send_message(
                 chat_id,
                 &format!(
@@ -176,14 +181,51 @@ impl Bot {
             return Ok(());
         }
 
+        // Videos are fetched from Terabox's transcoded HLS rendition, which
+        // works for guests. The transcoded copy is usually far smaller than the
+        // original file, so check that size instead of the share metadata.
+        if is_video {
+            let seg = self.tb.stream_segment(&surl, &fs_id.to_string(), "").await?;
+            if seg.total > MAX_BYTES {
+                self.send_message(
+                    chat_id,
+                    &format!(
+                        "🎬 {name}\nTranscoded size: {:.1} MB — over the 50 MB limit for Option A.\n\nUse the web app to stream/download it, or ask me to set up Option B (up to 2 GB).",
+                        seg.total as f64 / 1048576.0
+                    ),
+                )
+                .await?;
+                return Ok(());
+            }
+
+            self.chat_action(chat_id, "upload_video").await;
+            let ts = self.download(&seg.url).await?;
+            let stem = strip_ext(&name);
+
+            // Phones open MP4 far more reliably than MPEG-TS; remux when ffmpeg
+            // is available and fall back to the raw stream otherwise.
+            match remux_mp4(&ts).await {
+                Some(mp4) => {
+                    let caption = format!("{name}\n{:.1} MB · {}p", mp4.len() as f64 / 1048576.0, quality_label(&seg.quality));
+                    self.send_media(chat_id, mp4, &format!("{stem}.mp4"), &caption, true)
+                        .await?;
+                }
+                None => {
+                    let caption = format!("{name}\n{:.1} MB · MPEG-TS (install ffmpeg for MP4)", ts.len() as f64 / 1048576.0);
+                    self.send_media(chat_id, ts, &format!("{stem}.ts"), &caption, false)
+                        .await?;
+                }
+            }
+            return Ok(());
+        }
+
         let dlink = self.tb.file_dlink(&surl, fs_id).await?;
 
-        self.chat_action(chat_id, if is_video { "upload_video" } else { "upload_document" })
-            .await;
+        self.chat_action(chat_id, "upload_document").await;
 
         let data = self.download(&dlink).await?;
         let caption = format!("{name}\n{:.1} MB", data.len() as f64 / 1048576.0);
-        self.send_media(chat_id, data, &name, &caption, is_video).await?;
+        self.send_media(chat_id, data, &name, &caption, false).await?;
         Ok(())
     }
 
@@ -272,6 +314,112 @@ fn looks_like_link(t: &str) -> bool {
         || (l.contains("http") && l.contains("/s/"))
 }
 
+/// Drop the final extension from a file name.
+fn strip_ext(name: &str) -> String {
+    match name.rsplit_once('.') {
+        Some((stem, _)) if !stem.is_empty() => stem.to_string(),
+        _ => name.to_string(),
+    }
+}
+
+/// Turn `M3U8_AUTO_480` into a short label for the caption.
+fn quality_label(quality: &str) -> String {
+    quality
+        .rsplit_once('_')
+        .map(|(_, h)| h.to_string())
+        .unwrap_or_else(|| quality.to_string())
+}
+
+/// Locate an ffmpeg binary once. `TERAPLAY_FFMPEG` overrides the PATH lookup.
+fn ffmpeg_bin() -> Option<&'static str> {
+    use std::process::Stdio;
+    use std::sync::OnceLock;
+    static BIN: OnceLock<Option<String>> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let override_bin = std::env::var("TERAPLAY_FFMPEG")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        for candidate in override_bin.into_iter().chain(["ffmpeg".to_string()]) {
+            let ok = std::process::Command::new(&candidate)
+                .arg("-version")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if ok {
+                return Some(candidate);
+            }
+        }
+        None
+    })
+    .as_deref()
+}
+
+/// Remux in-memory MPEG-TS to a fragmented MP4. Returns `None` when ffmpeg is
+/// missing or the remux fails, so the caller can fall back to the raw stream.
+///
+/// Data is piped through stdin/stdout so no temporary files are needed (the
+/// sandboxed temp directory is not always writable for child processes).
+async fn remux_mp4(ts: &[u8]) -> Option<Vec<u8>> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+    use tokio::process::Command;
+
+    let ff = ffmpeg_bin()?;
+    let mut child = Command::new(ff)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "mpegts",
+            "-i",
+            "pipe:0",
+            "-c",
+            "copy",
+            "-bsf:a",
+            "aac_adtstoasc",
+            "-movflags",
+            "frag_keyframe+empty_moov+default_base_moof",
+            "-f",
+            "mp4",
+            "pipe:1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| eprintln!("[terabot] could not start ffmpeg: {e}"))
+        .ok()?;
+
+    let mut stdin = child.stdin.take()?;
+    let input = ts.to_vec();
+    let writer = tokio::spawn(async move {
+        let _ = stdin.write_all(&input).await;
+        let _ = stdin.shutdown().await;
+    });
+
+    let out = child.wait_with_output().await.ok()?;
+    let _ = writer.await;
+
+    if !out.status.success() {
+        eprintln!(
+            "[terabot] ffmpeg failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        return None;
+    }
+    if out.stdout.is_empty() {
+        eprintln!("[terabot] ffmpeg produced no output");
+        return None;
+    }
+    Some(out.stdout)
+}
+
 fn truncate(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
@@ -290,6 +438,47 @@ fn read_token() -> Option<String> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Diagnostic mode: `terabot --selftest <share-link> [out.mp4]` exercises the
+    // resolve → stream → remux pipeline without contacting Telegram.
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() >= 3 && args[1] == "--selftest" {
+        let bot = Bot::new(String::new());
+        let share = bot.tb.resolve(&args[2]).await?;
+        let surl = share["surl"].as_str().unwrap_or_default().to_string();
+        let files = share["files"].as_array().cloned().unwrap_or_default();
+        let file = files
+            .iter()
+            .find(|f| f["is_video"] == json!(true))
+            .or_else(|| files.first())
+            .ok_or_else(|| anyhow!("no files in share"))?;
+        let fs_id = file["fs_id"].as_i64().unwrap_or(0).to_string();
+        let name = file["name"].as_str().unwrap_or("video.mp4").to_string();
+        let seg = bot.tb.stream_segment(&surl, &fs_id, "").await?;
+        println!(
+            "stream: quality={} total={} duration={:.2}s",
+            seg.quality, seg.total, seg.duration
+        );
+        let ts = bot.download(&seg.url).await?;
+        println!("downloaded: {} bytes", ts.len());
+        let stem = strip_ext(&name);
+        let out = args
+            .get(3)
+            .cloned()
+            .unwrap_or_else(|| format!("{stem}.mp4"));
+        match remux_mp4(&ts).await {
+            Some(mp4) => {
+                tokio::fs::write(&out, &mp4).await?;
+                println!("remuxed: {} bytes -> {out}", mp4.len());
+            }
+            None => {
+                let ts_out = format!("{stem}.ts");
+                tokio::fs::write(&ts_out, &ts).await?;
+                println!("ffmpeg unavailable; wrote {ts_out} ({} bytes)", ts.len());
+            }
+        }
+        return Ok(());
+    }
+
     let Some(token) = read_token() else {
         eprintln!("No bot token. Set TELEGRAM_BOT_TOKEN or create telegram-token.txt.");
         std::process::exit(1);

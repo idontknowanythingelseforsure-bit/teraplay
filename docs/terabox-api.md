@@ -134,6 +134,38 @@ Allowed hosts: `terabox.com`, `teraboxcdn.com`, `terabox.app`,
 `teraboxapp.com`, `1024terabox.com`, `4funbox.com`, `dubox.com` and their
 subdomains. This is an SSRF guard, not a download mirror.
 
+## Login-free video streaming (transcoded HLS)
+
+`/share/streaming` returns an M3U8 for a shared video without a login. Its
+segment URLs carry a `range=<start>-<end>` window and a `ts_size=<total>`
+parameter. Neither is covered by the signature, so rewriting the window to
+`range=0-(ts_size-1)` returns the complete **transcoded** rendition. That is
+what `/api/hls` (byte-range M3U8), `/api/hls/seg` (Range-aware bytes) and
+`/api/hls/file` (ffmpeg remux to fragmented MP4) use.
+
+Important limitation (observed December 2026): guests only get a **4-minute
+preview** for long videos. Three separate ~500 MB–1 GB movies all returned a
+transcoded rendition of exactly 240 seconds (~6–10 MB). Short clips are
+returned in full. Higher renditions (`M3U8_AUTO_720` and above) return
+`errno 130` (VIP required).
+
+## Download is login-gated
+
+Anonymous direct downloads no longer work site-wide:
+
+- `/share/list` and `/api/filemetas` return files without a `dlink`, or
+  `errno -6` / `errno 2` for guests.
+- `/share/download?type=dlink` now returns `errno 460030` (`dragdrop`), i.e. a
+  drag-and-drop captcha.
+- `/api/home/info` (the source of the download `sign`) redirects guests to the
+  login page.
+
+So a full original-quality download requires the user's own Terabox session.
+The app reads an optional cookie from `terabox-cookie.txt` or `TERABOX_COOKIE`
+(a full cookie string or a bare `ndus` value). Without it, the app stays
+login-free but only videos are available, and only up to the 4-minute
+transcoded preview.
+
 ## What this does *not* do
 
 - No login, no account cookies, no `BDUSS`.

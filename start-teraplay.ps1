@@ -2,6 +2,7 @@
 # then records the public URL to public-url.txt and the clipboard.
 $ErrorActionPreference = "SilentlyContinue"
 $root = "I:\Projects\teraplay"
+$env:TERAPLAY_DEBUG = "1"
 $exe  = Join-Path $root "target\release\teraplay.exe"
 $cf   = Join-Path $root "tools\cloudflared.exe"
 
@@ -13,6 +14,16 @@ if (-not (Get-Process teraplay -ErrorAction SilentlyContinue)) {
         -RedirectStandardError  (Join-Path $root "server.err.log") `
         -WindowStyle Hidden
     Start-Sleep -Seconds 1
+}
+
+# Telegram bot (if a token file exists)
+$botExe = Join-Path $root "target\release\terabot.exe"
+$tokenFile = Join-Path $root "telegram-token.txt"
+if ((Test-Path $tokenFile) -and (Test-Path $botExe) -and -not (Get-Process terabot -ErrorAction SilentlyContinue)) {
+    Start-Process -FilePath $botExe -WorkingDirectory $root `
+        -RedirectStandardOutput (Join-Path $root "bot.out.log") `
+        -RedirectStandardError  (Join-Path $root "bot.err.log") `
+        -WindowStyle Hidden
 }
 
 if (-not (Get-Process cloudflared -ErrorAction SilentlyContinue)) {

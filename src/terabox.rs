@@ -11,6 +11,7 @@ use anyhow::{anyhow, Context, Result};
 use regex::Regex;
 use reqwest::Client;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
@@ -19,7 +20,28 @@ pub const UA: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36";
 
 const TOKEN_TTL: Duration = Duration::from_secs(600);
+const STREAM_TTL: Duration = Duration::from_secs(240);
 const API_BASE: &str = "https://www.terabox.com";
+
+/// A downloadable/streamable transcoded rendition of one shared video.
+///
+/// Terabox serves video through a signed M3U8 whose segment URLs carry a fixed
+/// `range=…` window. The window bytes themselves are not signed, so asking the
+/// same URL for `range=0-<total-1>` returns the whole transcoded file. Guests
+/// are shown only a short trial window in the playlist, but the full file is
+/// still byte-addressable — that is what makes login-free playback possible.
+#[derive(Clone, Debug)]
+pub struct StreamSeg {
+    /// Signed CDN URL already rewritten to cover the whole transcoded file.
+    pub url: String,
+    /// Total size of the transcoded file in bytes.
+    pub total: u64,
+    /// Total duration in seconds, when Terabox reported it.
+    pub duration: f64,
+    /// Quality label that produced this rendition (e.g. `M3U8_AUTO_480`).
+    pub quality: String,
+}
+
 
 pub fn build_client() -> Client {
     Client::builder()
@@ -34,6 +56,13 @@ pub fn build_client() -> Client {
 pub struct Terabox {
     client: Client,
     token: RwLock<Option<(String, Instant)>>,
+    streams: RwLock<HashMap<(String, String), (StreamSeg, Instant)>>,
+    /// Optional `Cookie` header from the user's own Terabox session.
+    ///
+    /// Downloads (and full-length video) are login-gated by Terabox. When the
+    /// user supplies `terabox-cookie.txt` (or `TERABOX_COOKIE`), that cookie is
+    /// sent with API requests. Guests remain fully supported without it.
+    cookie: Option<String>,
 }
 
 impl Terabox {
@@ -41,7 +70,14 @@ impl Terabox {
         Self {
             client,
             token: RwLock::new(None),
+            streams: RwLock::new(HashMap::new()),
+            cookie: auth_cookie(),
         }
+    }
+
+    /// The optional account cookie, formatted for a `Cookie` header.
+    pub fn cookie(&self) -> Option<&str> {
+        self.cookie.as_deref()
     }
 
     pub fn http(&self) -> &Client {
@@ -61,7 +97,9 @@ impl Terabox {
         let mut chosen: Option<(String, Value)> = None;
         let mut last_error: Option<anyhow::Error> = None;
 
-        for cand in surl_candidates(&raw) {
+        let cands = surl_candidates(&raw);
+        dbg(&format!("resolve raw={raw} candidates={cands:?}"));
+        for cand in cands {
             match self
                 .api(
                     "/api/shorturlinfo",
@@ -100,7 +138,7 @@ impl Terabox {
         let mut is_folder = info
             .get("list")
             .and_then(Value::as_array)
-            .map(|l| l.iter().any(|f| f.get("isdir").and_then(Value::as_i64) == Some(1)))
+            .map(|l| l.iter().any(|f| flex_i64(f.get("isdir")) == 1))
             .unwrap_or(false);
 
         // Some shares return only the top entry through shorturlinfo; fall back
@@ -109,9 +147,7 @@ impl Terabox {
             if let Ok(list) = self.list(&surl, "", 1, 100).await {
                 if !list.is_empty() {
                     files = files_from_list(&list, &surl);
-                    is_folder = list
-                        .iter()
-                        .any(|f| f.get("isdir").and_then(Value::as_i64) == Some(1));
+                    is_folder = list.iter().any(|f| flex_i64(f.get("isdir")) == 1);
                 }
             }
         }
@@ -143,16 +179,49 @@ impl Terabox {
     /// List a folder (or the root of a folder share).
     pub async fn list(&self, surl: &str, dir: &str, page: u32, num: u32) -> Result<Vec<Value>> {
         let token = self.js_token(surl).await?;
-        let mut params = vec![
-            ("shorturl", surl.to_string()),
+        let info = self
+            .api(
+                "/api/shorturlinfo",
+                &[
+                    ("shorturl", surl.to_string()),
+                    ("root", "1".into()),
+                    ("scene", "".into()),
+                    ("dp-logid", dp_logid()),
+                ],
+                &token,
+            )
+            .await
+            .ok();
+
+        // `/api/shorturlinfo` wants the `1…` form while `/share/list` wants the
+        // id without that prefix.
+        let bare = bare_surl(surl);
+        let mut params: Vec<(&str, String)> = vec![
+            ("shorturl", bare.to_string()),
             ("root", "1".into()),
             ("page", page.max(1).to_string()),
             ("num", num.clamp(1, 200).to_string()),
-            ("by", "time".into()),
-            ("order", "desc".into()),
+            ("by", "name".into()),
+            ("order", "asc".into()),
             ("scene", "".into()),
             ("dp-logid", dp_logid()),
         ];
+        if let Some(info) = &info {
+            if let Some(sign) = info.get("sign").and_then(Value::as_str) {
+                if !sign.is_empty() {
+                    params.push(("sign", sign.to_string()));
+                }
+            }
+            if let Some(ts) = info.get("timestamp") {
+                params.push(("timestamp", json_num(ts)));
+            }
+            if let Some(id) = info.get("shareid") {
+                params.push(("shareid", json_num(id)));
+            }
+            if let Some(uk) = info.get("uk") {
+                params.push(("uk", json_num(uk)));
+            }
+        }
         if !dir.is_empty() && dir != "/" {
             params.push(("dir", dir.to_string()));
         }
@@ -164,16 +233,30 @@ impl Terabox {
             .unwrap_or_default())
     }
 
-    /// Resolve the direct media URL for one file id.
-    pub async fn file_dlink(&self, surl: &str, fs_id: i64) -> Result<String> {
+    /// Obtain a signed, whole-file CDN URL for one shared video.
+    ///
+    /// The playlist Terabox hands to guests contains a *trial* window (usually
+    /// 10 s) in its `range=…` parameter, but that parameter is not covered by
+    /// the signature. Rewriting it to `0-(total-1)`, where `total` is the
+    /// playlist's own `ts_size`, yields the complete transcoded file.
+    pub async fn stream_segment(
+        &self,
+        surl: &str,
+        fs_id: &str,
+        quality: &str,
+    ) -> Result<StreamSeg> {
+        let key = (surl.to_string(), fs_id.to_string());
+        if let Some((seg, at)) = self.streams.read().await.get(&key) {
+            if at.elapsed() < STREAM_TTL {
+                return Ok(seg.clone());
+            }
+        }
+
         let token = self.js_token(surl).await?;
-        let target = serde_json::to_string(&[fs_id.to_string()])?;
-        let v = self
+        let info = self
             .api(
-                "/api/filemetas",
+                "/api/shorturlinfo",
                 &[
-                    ("target", target),
-                    ("dlink", "1".into()),
                     ("shorturl", surl.to_string()),
                     ("root", "1".into()),
                     ("scene", "".into()),
@@ -182,6 +265,114 @@ impl Terabox {
                 &token,
             )
             .await?;
+        check_errno(&info, "shorturlinfo")?;
+
+        let uk = info
+            .get("uk")
+            .map(json_num)
+            .filter(|s| !s.is_empty() && s != "null")
+            .ok_or_else(|| anyhow!("Terabox did not return the share owner."))?;
+        let shareid = info
+            .get("shareid")
+            .map(json_num)
+            .filter(|s| !s.is_empty() && s != "null")
+            .ok_or_else(|| anyhow!("Terabox did not return the share id."))?;
+        let sign = info
+            .get("sign")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let timestamp = info.get("timestamp").map(json_num).unwrap_or_default();
+        let duration = file_duration(&info, fs_id);
+
+        let mut last = String::new();
+        for ty in quality_order(quality) {
+            let path = format!(
+                "/share/streaming?uk={uk}&shareid={shareid}&type={ty}&fid={fs_id}&sign={sign}&timestamp={timestamp}&jsToken={token}&esl=1&isplayer=1&ehps=1&clienttype=0&app_id={APP_ID}&web=1&channel=dubox"
+            );
+            let url = format!("{API_BASE}{path}");
+            let resp = self
+                .client
+                .get(&url)
+                .header("Referer", "https://www.terabox.com/")
+                .header("Accept", "*/*")
+                .send()
+                .await
+                .with_context(|| format!("request to {path} failed"))?;
+            let text = resp.text().await.unwrap_or_default();
+            dbg(&format!("streaming {ty} -> {}", truncate(&text, 400)));
+
+            if let Some(seg_url) = first_segment(&text) {
+                let total = param_u64(&seg_url, "ts_size")
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| anyhow!("Terabox did not report the stream size."))?;
+                let full = rewrite_range(&seg_url, 0, total - 1);
+                let seg = StreamSeg {
+                    url: full,
+                    total,
+                    duration,
+                    quality: ty.to_string(),
+                };
+                self.streams
+                    .write()
+                    .await
+                    .insert(key.clone(), (seg.clone(), Instant::now()));
+                return Ok(seg);
+            }
+            last = text;
+        }
+        Err(anyhow!(
+            "Terabox did not return a playable stream for this video: {}",
+            truncate(&last, 200)
+        ))
+    }
+
+    /// Resolve the direct media URL for one file id.
+    pub async fn file_dlink(&self, surl: &str, fs_id: i64) -> Result<String> {
+        let token = self.js_token(surl).await?;
+
+        // Guest `filemetas` sometimes requires the share's sign/timestamp, which
+        // come from shorturlinfo. Include them when present.
+        let info = self
+            .api(
+                "/api/shorturlinfo",
+                &[
+                    ("shorturl", surl.to_string()),
+                    ("root", "1".into()),
+                    ("scene", "".into()),
+                    ("dp-logid", dp_logid()),
+                ],
+                &token,
+            )
+            .await
+            .ok();
+
+        let target = serde_json::to_string(&[fs_id.to_string()])?;
+        let mut params: Vec<(&str, String)> = vec![
+            ("target", target),
+            ("dlink", "1".into()),
+            ("shorturl", surl.to_string()),
+            ("root", "1".into()),
+            ("scene", "".into()),
+            ("dp-logid", dp_logid()),
+        ];
+        if let Some(info) = &info {
+            if let Some(sign) = info.get("sign").and_then(Value::as_str) {
+                if !sign.is_empty() {
+                    params.push(("sign", sign.to_string()));
+                }
+            }
+            if let Some(ts) = info.get("timestamp") {
+                let s = match ts {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                if !s.is_empty() && s != "null" {
+                    params.push(("timestamp", s));
+                }
+            }
+        }
+        let v = self.api("/api/filemetas", &params, &token).await?;
         check_errno(&v, "filemetas")?;
 
         if let Some(info) = v.get("info").and_then(Value::as_array) {
@@ -227,19 +418,24 @@ impl Terabox {
         }
 
         let url = format!("{API_BASE}{path}");
-        let resp = self
+        let mut req = self
             .client
             .get(&url)
             .query(&params)
             .header("Referer", "https://www.terabox.com/")
             .header("Accept", "application/json, text/plain, */*")
-            .header("Accept-Language", "en-US,en;q=0.9")
+            .header("Accept-Language", "en-US,en;q=0.9");
+        if let Some(cookie) = &self.cookie {
+            req = req.header("Cookie", cookie);
+        }
+        let resp = req
             .send()
             .await
             .with_context(|| format!("request to {path} failed"))?;
 
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
+        dbg(&format!("{path} -> HTTP {status}: {}", truncate(&text, 700)));
         if !status.is_success() {
             return Err(anyhow!(
                 "Terabox {path} returned HTTP {status}: {}",
@@ -260,11 +456,15 @@ impl Terabox {
         }
 
         let page_url = format!("{API_BASE}/sharing/link?surl={surl}");
-        let html = self
+        let mut req = self
             .client
             .get(&page_url)
             .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-            .header("Accept-Language", "en-US,en;q=0.9")
+            .header("Accept-Language", "en-US,en;q=0.9");
+        if let Some(cookie) = &self.cookie {
+            req = req.header("Cookie", cookie);
+        }
+        let html = req
             .send()
             .await
             .context("could not open the Terabox share page")?
@@ -385,15 +585,15 @@ pub fn normalize_files(list: &[Value], surl: &str) -> Vec<Value> {
 }
 
 fn client_file(f: &Value, surl: &str) -> Value {
-    let fs_id = f.get("fs_id").and_then(Value::as_i64).unwrap_or(0);
+    let fs_id = flex_i64(f.get("fs_id"));
     let name = f
         .get("server_filename")
         .or_else(|| f.get("filename"))
         .and_then(Value::as_str)
         .unwrap_or("file");
     let path = f.get("path").and_then(Value::as_str).unwrap_or("");
-    let size = f.get("size").and_then(Value::as_u64).unwrap_or(0);
-    let isdir = f.get("isdir").and_then(Value::as_i64) == Some(1);
+    let size = flex_u64(f.get("size"));
+    let isdir = flex_i64(f.get("isdir")) == 1;
     let thumb = f
         .get("thumbs")
         .and_then(|t| {
@@ -415,16 +615,36 @@ fn client_file(f: &Value, surl: &str) -> Value {
         Value::String(media_url(thumb, "thumb.jpg", false))
     };
     let is_video = !isdir && is_video_name(name);
-    let play_val = if is_video {
-        dlink
-            .map(|d| Value::String(media_url(d, name, false)))
-            .unwrap_or(Value::Null)
+    let fs_id_s = fs_id.to_string();
+
+    // Videos are served from Terabox's transcoded HLS stream, which works for
+    // guests. Non-video files still need a direct link (login-gated).
+    let hls_url = if is_video {
+        Some(format!(
+            "/api/hls?{}",
+            query(&[("u", surl), ("f", &fs_id_s)])
+        ))
     } else {
-        Value::Null
+        None
     };
+    let hls_file = if is_video {
+        Some(format!(
+            "/api/hls/file?{}",
+            query(&[("u", surl), ("f", &fs_id_s), ("name", name)])
+        ))
+    } else {
+        None
+    };
+
+    let play_val = dlink
+        .map(|d| Value::String(media_url(d, name, false)))
+        .or_else(|| hls_url.map(Value::String))
+        .unwrap_or(Value::Null);
     let download_val = dlink
         .map(|d| Value::String(media_url(d, name, true)))
+        .or_else(|| hls_file.map(Value::String))
         .unwrap_or(Value::Null);
+    let needs_link = dlink.is_none() && !isdir && !is_video;
 
     json!({
         "fs_id": fs_id,
@@ -436,10 +656,100 @@ fn client_file(f: &Value, surl: &str) -> Value {
         "thumb": thumb_val,
         "play_url": play_val,
         "download_url": download_val,
-        "needs_link": dlink.is_none() && !isdir,
+        "needs_link": needs_link,
         "surl": surl,
     })
 }
+
+/// Percent-encode a query string from raw pairs (RFC 3986, space as `%20`).
+pub fn query(pairs: &[(&str, &str)]) -> String {
+    url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(pairs.iter().copied())
+        .finish()
+}
+
+/// `/share/list` wants the share id without the leading `1` that
+/// `/api/shorturlinfo` requires.
+fn bare_surl(surl: &str) -> &str {
+    surl.strip_prefix('1').filter(|s| !s.is_empty()).unwrap_or(surl)
+}
+
+/// Render a JSON number/string as a plain string (Terabox mixes the two).
+fn json_num(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+fn file_duration(info: &Value, fs_id: &str) -> f64 {
+    let want = fs_id.trim();
+    info.get("list")
+        .and_then(Value::as_array)
+        .and_then(|list| {
+            list.iter()
+                .find(|f| flex_i64(f.get("fs_id")).to_string() == want)
+                .or_else(|| list.first())
+        })
+        .and_then(|f| f.get("duration"))
+        .and_then(|d| match d {
+            Value::Number(n) => n.as_f64(),
+            Value::String(s) => s.parse::<f64>().ok(),
+            _ => None,
+        })
+        .unwrap_or(0.0)
+}
+
+fn quality_order(quality: &str) -> Vec<&'static str> {
+    match quality {
+        "360" => vec!["M3U8_AUTO_360", "M3U8_FLV_264_360", "M3U8_AUTO_480"],
+        _ => vec![
+            "M3U8_AUTO_480",
+            "M3U8_FLV_264_480",
+            "M3U8_AUTO_360",
+            "M3U8_FLV_264_360",
+        ],
+    }
+}
+
+/// Pull the first media URL out of an M3U8 playlist response.
+fn first_segment(playlist: &str) -> Option<String> {
+    playlist
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("https://") && line.contains("freeterabox.com"))
+        .map(str::to_string)
+}
+
+fn param_u64(url: &str, name: &str) -> Option<u64> {
+    url::Url::parse(url)
+        .ok()?
+        .query_pairs()
+        .find(|(k, _)| k == name)
+        .and_then(|(_, v)| v.parse::<u64>().ok())
+}
+
+/// Replace (or add) the `range` query parameter of a signed segment URL.
+fn rewrite_range(url: &str, start: u64, end: u64) -> String {
+    let value = format!("range={start}-{end}");
+    if let Ok(mut parsed) = url::Url::parse(url) {
+        let pairs: Vec<(String, String)> = parsed
+            .query_pairs()
+            .filter(|(k, _)| k != "range")
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        let mut q = url::form_urlencoded::Serializer::new(String::new());
+        for (k, v) in &pairs {
+            q.append_pair(k, v);
+        }
+        q.append_pair("range", &format!("{start}-{end}"));
+        parsed.set_query(Some(&q.finish()));
+        return parsed.to_string();
+    }
+    format!("{url}&{value}")
+}
+
 
 pub fn media_url(dlink: &str, name: &str, download: bool) -> String {
     let q = url::form_urlencoded::Serializer::new(String::new())
@@ -459,6 +769,30 @@ pub fn is_video_name(name: &str) -> bool {
     )
 }
 
+/// Read an optional account cookie from `TERABOX_COOKIE` or a local file.
+///
+/// Accepts either a full cookie string (`ndus=…; other=…`) or a bare `ndus`
+/// value, in which case the `ndus=` prefix is added.
+fn auth_cookie() -> Option<String> {
+    let raw = std::env::var("TERABOX_COOKIE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            ["terabox-cookie.txt", "cookies.txt"]
+                .iter()
+                .find_map(|name| std::fs::read_to_string(name).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })?;
+    // A cookie line copied from DevTools already has `name=value` pairs.
+    if raw.contains('=') {
+        Some(raw)
+    } else {
+        Some(format!("ndus={raw}"))
+    }
+}
+
 fn dp_logid() -> String {
     // A plausible 20-digit log id; the endpoint accepts one per request.
     let n = std::time::SystemTime::now()
@@ -468,8 +802,35 @@ fn dp_logid() -> String {
     format!("{:020}", n % 10_000_000_000_000_000_000u128)
 }
 
+/// Terabox mixes JSON types: ids/sizes/flags are sometimes numbers, sometimes
+/// strings. Parse either shape.
+fn flex_i64(v: Option<&Value>) -> i64 {
+    match v {
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(0),
+        Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn flex_u64(v: Option<&Value>) -> u64 {
+    match v {
+        Some(Value::Number(n)) => n.as_u64().unwrap_or(0),
+        Some(Value::String(s)) => s.trim().parse::<u64>().unwrap_or(0),
+        _ => 0,
+    }
+}
+
 fn truncate(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
+}
+
+fn dbg(msg: &str) {
+    let on = std::env::var("TERAPLAY_DEBUG")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if on {
+        eprintln!("[terabox] {msg}");
+    }
 }
 
 #[cfg(test)]

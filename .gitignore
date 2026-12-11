@@ -4,4 +4,5 @@
 *.log
 .env
 telegram-token.txt
+terabox-cookie.txt
 public-url.txt

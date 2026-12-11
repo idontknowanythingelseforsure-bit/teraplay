@@ -1,10 +1,11 @@
 /* TeraPlay service worker — app-shell caching for installability + offline UI. */
-const CACHE = "teraplay-v1";
+const CACHE = "teraplay-v2";
 const CORE = [
   "/",
   "/index.html",
   "/styles.css",
   "/app.js",
+  "/hls.min.js",
   "/manifest.json",
   "/icon-192.png",
   "/icon-512.png",

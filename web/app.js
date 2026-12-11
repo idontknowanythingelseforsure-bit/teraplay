@@ -45,6 +45,8 @@ const state = {
   bookmarks: readStore("teraplay.bookmarks", []),
 };
 
+let hlsPlayer = null;
+
 function readStore(key, fallback) {
   try {
     const raw = localStorage.getItem(key);
@@ -386,7 +388,7 @@ async function playFile(file) {
       await ensureLinks(file);
     }
     els.playerTitle.textContent = file.name;
-    els.video.src = file.play_url;
+    attachStream(file.play_url);
     els.playerDownload.href = file.download_url || "#";
     els.playerDownload.setAttribute("download", file.name);
     els.playerStatus.textContent = formatSize(file.size);
@@ -395,6 +397,48 @@ async function playFile(file) {
     addHistoryEntry(file);
   } catch (err) {
     toast(err.message || String(err));
+  }
+}
+
+/** Attach a plain file or a TeraPlay HLS playlist to the player. */
+function attachStream(url) {
+  destroyHls();
+  const video = els.video;
+  const isHls = url.includes("/api/hls?");
+  if (!isHls) {
+    video.src = url;
+    return;
+  }
+  if (window.Hls && window.Hls.isSupported()) {
+    const hls = new window.Hls({ enableWorker: true, maxBufferLength: 30 });
+    hls.on(window.Hls.Events.ERROR, (_evt, data) => {
+      if (!data || !data.fatal) return;
+      if (data.type === window.Hls.ErrorTypes.NETWORK_ERROR) {
+        hls.startLoad();
+      } else if (data.type === window.Hls.ErrorTypes.MEDIA_ERROR) {
+        hls.recoverMediaError();
+      } else {
+        destroyHls();
+        toast(`Playback failed: ${data.details || "unknown error"}`);
+      }
+    });
+    hls.loadSource(url);
+    hls.attachMedia(video);
+    hlsPlayer = hls;
+  } else {
+    // Safari/iOS plays HLS natively; other browsers will at least try.
+    video.src = url;
+  }
+}
+
+function destroyHls() {
+  if (hlsPlayer) {
+    try {
+      hlsPlayer.destroy();
+    } catch {
+      /* already gone */
+    }
+    hlsPlayer = null;
   }
 }
 
@@ -439,6 +483,7 @@ els.downloadAll.addEventListener("click", async () => {
 
 function closePlayer() {
   els.video.pause();
+  destroyHls();
   els.video.removeAttribute("src");
   els.video.load();
   els.player.hidden = true;
